@@ -35,6 +35,8 @@ To pause auto-sync temporarily: `set SYNC_DISABLE=1` (Windows) or `export SYNC_D
 
 Logs: `.cursor/sync.log` (gitignored).
 
+Auto-sync only commits `src/`, `public/`, `index.html`, the package files, README and build config. Anything else, such as new scripts or workflow changes, has to be committed by hand. It also refuses to push if a staged file looks like a secret (`.env*`, `*.pem`, `*.key`, `*secret*`).
+
 ## 🎯 What You'll Find
 
 ### 💼 Professional Experience

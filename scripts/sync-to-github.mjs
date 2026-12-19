@@ -14,6 +14,25 @@ const LOG_FILE = join(STATE_DIR, 'sync.log');
 const DEBOUNCE_MS = 15_000;
 const TARGET_BRANCH = 'main';
 
+// Only these paths are ever auto-committed. Anything else (a stray .env, a key, a
+// scratch file) stays local until you commit it by hand.
+const SYNC_PATHS = [
+  'src',
+  'public',
+  'index.html',
+  'package.json',
+  'package-lock.json',
+  'README.md',
+  'vite.config.ts',
+  'eslint.config.js',
+  'tsconfig.json',
+  'tsconfig.app.json',
+  'tsconfig.node.json',
+];
+
+// Refuse to push if a staged file looks like a secret.
+const SECRET_FILE = /(^|\/)(\.env(\..*)?|.*\.(pem|key|pfx|p12)|id_rsa.*|.*secret.*)$/i;
+
 function log(message) {
   const line = `[sync] ${new Date().toISOString()} ${message}\n`;
   mkdirSync(STATE_DIR, { recursive: true });
@@ -89,7 +108,19 @@ function main() {
   }
 
   try {
-    git('add -A');
+    const existing = SYNC_PATHS.filter((p) => existsSync(join(ROOT, p)));
+    git(`add -A -- ${existing.map((p) => JSON.stringify(p)).join(' ')}`);
+    const staged = git('diff --cached --name-only').split('\n').filter(Boolean);
+    if (staged.length === 0) {
+      log('skipped (no changes in synced paths)');
+      return;
+    }
+    const risky = staged.filter((f) => SECRET_FILE.test(f));
+    if (risky.length > 0) {
+      git(`reset -q -- ${risky.map((f) => JSON.stringify(f)).join(' ')}`);
+      log(`refused: secret-looking files staged (${risky.join(', ')}); nothing pushed`);
+      return;
+    }
     const summary = porcelain
       .split('\n')
       .slice(0, 8)
