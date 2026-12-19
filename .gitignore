@@ -23,6 +23,10 @@ dist-ssr
 *.sln
 *.sw?
 .env
+.env.*
+*.pem
+*.key
+*.pfx
 
 # Auto-sync state (hooks + watch:sync)
 .cursor/sync-state.json
