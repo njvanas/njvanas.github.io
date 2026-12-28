@@ -3,7 +3,7 @@
  * Commits and pushes local changes to origin/main.
  * Used by Cursor hooks and optional file watcher (npm run watch:sync).
  */
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -58,8 +58,9 @@ function writeState(lastRun) {
   writeFileSync(STATE_FILE, JSON.stringify({ lastRun }));
 }
 
-function git(args) {
-  return execSync(`git ${args}`, {
+// No shell: file names can contain $(...) or backticks, which a shell would execute.
+function git(...args) {
+  return execFileSync('git', args, {
     cwd: ROOT,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -85,7 +86,7 @@ function main() {
 
   let branch;
   try {
-    branch = git('rev-parse --abbrev-ref HEAD');
+    branch = git('rev-parse', '--abbrev-ref', 'HEAD');
   } catch (error) {
     log(`failed: not a git repository (${error.message})`);
     return;
@@ -101,7 +102,7 @@ function main() {
     return;
   }
 
-  const porcelain = git('status --porcelain');
+  const porcelain = git('status', '--porcelain');
   if (!porcelain) {
     log('skipped (no changes)');
     return;
@@ -109,27 +110,23 @@ function main() {
 
   try {
     const existing = SYNC_PATHS.filter((p) => existsSync(join(ROOT, p)));
-    git(`add -A -- ${existing.map((p) => JSON.stringify(p)).join(' ')}`);
-    const staged = git('diff --cached --name-only').split('\n').filter(Boolean);
+    git('add', '-A', '--', ...existing);
+    // -z: git otherwise quotes non-ASCII names, and the closing quote defeats SECRET_FILE.
+    const staged = git('diff', '--cached', '--name-only', '-z').split('\0').filter(Boolean);
     if (staged.length === 0) {
       log('skipped (no changes in synced paths)');
       return;
     }
     const risky = staged.filter((f) => SECRET_FILE.test(f));
     if (risky.length > 0) {
-      git(`reset -q -- ${risky.map((f) => JSON.stringify(f)).join(' ')}`);
+      git('reset', '-q', '--', ...risky);
       log(`refused: secret-looking files staged (${risky.join(', ')}); nothing pushed`);
       return;
     }
-    const summary = porcelain
-      .split('\n')
-      .slice(0, 8)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .join('\n');
-    const body = summary || 'portfolio update';
-    git(`commit -m "chore: auto-sync portfolio updates" -m ${JSON.stringify(body)}`);
-    git(`push origin ${TARGET_BRANCH}`);
+    // Staged names only, so names of unsynced local files never reach the public history.
+    const body = staged.slice(0, 8).join('\n');
+    git('commit', '-m', 'chore: auto-sync portfolio updates', '-m', body);
+    git('push', 'origin', TARGET_BRANCH);
     log('pushed to GitHub');
   } catch (error) {
     const detail = error.stderr?.toString().trim() || error.message;
