@@ -4,8 +4,8 @@
  * Used by Cursor hooks and optional file watcher (npm run watch:sync).
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 const ROOT = process.cwd();
 const STATE_DIR = join(ROOT, '.cursor');
@@ -31,7 +31,11 @@ const SYNC_PATHS = [
 ];
 
 // Refuse to push if a staged file looks like a secret.
-const SECRET_FILE = /(^|\/)(\.env(\..*)?|.*\.(pem|key|pfx|p12)|id_rsa.*|.*secret.*)$/i;
+const SECRET_FILE = /(^|\/)(\.env(\..*)?|.*\.(pem|key|pfx|p12)|id_rsa.*|.*secret.*)$/is;
+
+function isSynced(file) {
+  return SYNC_PATHS.some((p) => file === p || file.startsWith(`${p}/`));
+}
 
 function log(message) {
   const line = `[sync] ${new Date().toISOString()} ${message}\n`;
@@ -60,11 +64,35 @@ function writeState(lastRun) {
 
 // No shell: file names can contain $(...) or backticks, which a shell would execute.
 function git(...args) {
+  return runGit(args).trim();
+}
+
+function runGit(args, env = process.env, input) {
   return execFileSync('git', args, {
     cwd: ROOT,
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+    env,
+    input,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+// Commit exactly the inspected entries. Anything staged by hand outside SYNC_PATHS
+// is left out of the commit and stays staged in the real index.
+function commitWithout(files, messages) {
+  const index = resolve(ROOT, git('rev-parse', '--git-path', 'sync-index'));
+  const env = { ...process.env, GIT_INDEX_FILE: index };
+  try {
+    copyFileSync(resolve(ROOT, git('rev-parse', '--git-path', 'index')), index);
+    runGit(
+      ['--literal-pathspecs', 'reset', '-q', '--pathspec-from-file=-', '--pathspec-file-nul'],
+      env,
+      `${files.join('\0')}\0`,
+    );
+    runGit(['commit', ...messages], env);
+  } finally {
+    rmSync(index, { force: true });
+  }
 }
 
 function main() {
@@ -110,22 +138,37 @@ function main() {
 
   try {
     const existing = SYNC_PATHS.filter((p) => existsSync(join(ROOT, p)));
-    git('add', '-A', '--', ...existing);
+    // `git add -A` without any paths would stage the whole repository.
+    if (existing.length > 0) {
+      git('add', '-A', '--', ...existing);
+    }
     // -z: git otherwise quotes non-ASCII names, and the closing quote defeats SECRET_FILE.
-    const staged = git('diff', '--cached', '--name-only', '-z').split('\0').filter(Boolean);
+    const allStaged = runGit(['diff', '--cached', '--name-only', '--no-renames', '-z'])
+      .split('\0')
+      .filter(Boolean);
+    const staged = allStaged.filter(isSynced);
+    const outside = allStaged.filter((f) => !isSynced(f));
+    if (outside.length > 0) {
+      log(`left ${outside.length} staged file(s) outside synced paths for a manual commit`);
+    }
     if (staged.length === 0) {
       log('skipped (no changes in synced paths)');
       return;
     }
     const risky = staged.filter((f) => SECRET_FILE.test(f));
     if (risky.length > 0) {
-      git('reset', '-q', '--', ...risky);
+      git('--literal-pathspecs', 'reset', '-q', '--', ...risky);
       log(`refused: secret-looking files staged (${risky.join(', ')}); nothing pushed`);
       return;
     }
     // Staged names only, so names of unsynced local files never reach the public history.
     const body = staged.slice(0, 8).join('\n');
-    git('commit', '-m', 'chore: auto-sync portfolio updates', '-m', body);
+    const messages = ['-m', 'chore: auto-sync portfolio updates', '-m', body];
+    if (outside.length > 0) {
+      commitWithout(outside, messages);
+    } else {
+      git('commit', ...messages);
+    }
     git('push', 'origin', TARGET_BRANCH);
     log('pushed to GitHub');
   } catch (error) {
